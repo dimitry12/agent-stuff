@@ -6,7 +6,7 @@
  * bubblewrap on Linux).
  *
  * Config files (merged, project takes precedence):
- * - ~/.pi/agent/sandbox.json (global)
+ * - ~/.srt-settings.json (global, same default used by the srt CLI)
  * - <cwd>/.pi/sandbox.json (project-local)
  *
  * Example .pi/sandbox.json:
@@ -40,7 +40,8 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { type BashOperations, createBashTool } from "@mariozechner/pi-coding-agent";
@@ -48,6 +49,9 @@ import { type BashOperations, createBashTool } from "@mariozechner/pi-coding-age
 interface SandboxConfig extends SandboxRuntimeConfig {
 	enabled?: boolean;
 }
+
+const EXTENSION_DIR = dirname(fileURLToPath(import.meta.url));
+const INSTRUCTIONS_PATH = join(EXTENSION_DIR, "sandbox-instructions.md");
 
 const DEFAULT_CONFIG: SandboxConfig = {
 	enabled: true,
@@ -75,7 +79,7 @@ const DEFAULT_CONFIG: SandboxConfig = {
 
 function loadConfig(cwd: string): SandboxConfig {
 	const projectConfigPath = join(cwd, ".pi", "sandbox.json");
-	const globalConfigPath = join(homedir(), ".pi", "agent", "sandbox.json");
+	const globalConfigPath = join(homedir(), ".srt-settings.json");
 
 	let globalConfig: Partial<SandboxConfig> = {};
 	let projectConfig: Partial<SandboxConfig> = {};
@@ -100,7 +104,7 @@ function loadConfig(cwd: string): SandboxConfig {
 }
 
 function deepMerge(base: SandboxConfig, overrides: Partial<SandboxConfig>): SandboxConfig {
-	const result: SandboxConfig = { ...base };
+	const result: SandboxConfig = { ...base, ...overrides };
 
 	if (overrides.enabled !== undefined) result.enabled = overrides.enabled;
 	if (overrides.network) {
@@ -110,35 +114,46 @@ function deepMerge(base: SandboxConfig, overrides: Partial<SandboxConfig>): Sand
 		result.filesystem = { ...base.filesystem, ...overrides.filesystem };
 	}
 
-	const extOverrides = overrides as {
-		ignoreViolations?: Record<string, string[]>;
-		enableWeakerNestedSandbox?: boolean;
-	};
-	const extResult = result as { ignoreViolations?: Record<string, string[]>; enableWeakerNestedSandbox?: boolean };
-
-	if (extOverrides.ignoreViolations) {
-		extResult.ignoreViolations = extOverrides.ignoreViolations;
-	}
-	if (extOverrides.enableWeakerNestedSandbox !== undefined) {
-		extResult.enableWeakerNestedSandbox = extOverrides.enableWeakerNestedSandbox;
-	}
-
 	return result;
 }
 
-function createSandboxedBashOps(): BashOperations {
+function addUniquePath(paths: string[] | undefined, path: string): string[] {
+	return Array.from(new Set([...(paths ?? []), path]));
+}
+
+function resolveUserPath(input: string, cwd: string): string {
+	const path = input.trim();
+	if (path.startsWith("~") || isAbsolute(path)) return path;
+	return resolve(cwd, path);
+}
+
+function comparablePath(input: string, cwd: string): string {
+	const path = input.trim();
+	const expandedPath = path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+	return isAbsolute(expandedPath) ? resolve(expandedPath) : resolve(cwd, expandedPath);
+}
+
+function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): BashOperations {
 	return {
 		async exec(command, cwd, { onData, signal, timeout }) {
 			if (!existsSync(cwd)) {
 				throw new Error(`Working directory does not exist: ${cwd}`);
 			}
 
-			const wrappedCommand = await SandboxManager.wrapWithSandbox(command);
+			const wrappedCommand = await SandboxManager.wrapWithSandbox(command, undefined, getConfig());
 
 			return new Promise((resolve, reject) => {
 				const child = spawn("bash", ["-c", wrappedCommand], {
 					cwd,
 					detached: true,
+					env: {
+						...process.env,
+						UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(cwd, ".uv-cache"),
+						DVC_GLOBAL_CONFIG_DIR: process.env.DVC_GLOBAL_CONFIG_DIR ?? join(cwd, ".dvc-global-config"),
+						DVC_SYSTEM_CONFIG_DIR: process.env.DVC_SYSTEM_CONFIG_DIR ?? join(cwd, ".dvc-system-config"),
+						DVC_SITE_CACHE_DIR: process.env.DVC_SITE_CACHE_DIR ?? join(cwd, ".dvc-site-cache"),
+						DVC_NO_ANALYTICS: process.env.DVC_NO_ANALYTICS ?? "1",
+					},
 					stdio: ["ignore", "pipe", "pipe"],
 				});
 
@@ -207,6 +222,7 @@ export default function (pi: ExtensionAPI) {
 
 	let sandboxEnabled = false;
 	let sandboxInitialized = false;
+	let activeConfig: SandboxConfig | undefined;
 
 	pi.registerTool({
 		...localBash,
@@ -217,7 +233,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const sandboxedBash = createBashTool(localCwd, {
-				operations: createSandboxedBashOps(),
+				operations: createSandboxedBashOps(() => activeConfig),
 			});
 			return sandboxedBash.execute(id, params, signal, onUpdate);
 		},
@@ -225,7 +241,33 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("user_bash", () => {
 		if (!sandboxEnabled || !sandboxInitialized) return;
-		return { operations: createSandboxedBashOps() };
+		return { operations: createSandboxedBashOps(() => activeConfig) };
+	});
+
+	pi.on("before_agent_start", async (event) => {
+		if (!sandboxEnabled || !sandboxInitialized || !activeConfig) return;
+
+		let instructions = "The bash command executes in an OS-level sandbox.";
+		try {
+			instructions = readFileSync(INSTRUCTIONS_PATH, "utf-8").trim();
+		} catch {
+			// Fall back to inline instructions if the optional markdown file is missing.
+		}
+
+		return {
+			systemPrompt:
+				event.systemPrompt +
+				`
+
+${instructions}
+
+Sandbox configuration currently in use:
+
+\`\`\`json
+${JSON.stringify(activeConfig, null, 2)}
+\`\`\`
+`,
+		};
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -233,6 +275,7 @@ export default function (pi: ExtensionAPI) {
 
 		if (noSandbox) {
 			sandboxEnabled = false;
+			activeConfig = undefined;
 			ctx.ui.notify("Sandbox disabled via --no-sandbox", "warning");
 			return;
 		}
@@ -241,6 +284,7 @@ export default function (pi: ExtensionAPI) {
 
 		if (!config.enabled) {
 			sandboxEnabled = false;
+			activeConfig = undefined;
 			ctx.ui.notify("Sandbox disabled via config", "info");
 			return;
 		}
@@ -248,6 +292,7 @@ export default function (pi: ExtensionAPI) {
 		const platform = process.platform;
 		if (platform !== "darwin" && platform !== "linux") {
 			sandboxEnabled = false;
+			activeConfig = undefined;
 			ctx.ui.notify(`Sandbox not supported on ${platform}`, "warning");
 			return;
 		}
@@ -259,14 +304,14 @@ export default function (pi: ExtensionAPI) {
 			};
 
 			await SandboxManager.initialize({
-				network: config.network,
-				filesystem: config.filesystem,
+				...config,
 				ignoreViolations: configExt.ignoreViolations,
 				enableWeakerNestedSandbox: configExt.enableWeakerNestedSandbox,
 			});
 
 			sandboxEnabled = true;
 			sandboxInitialized = true;
+			activeConfig = config;
 
 			const networkCount = config.network?.allowedDomains?.length ?? 0;
 			const writeCount = config.filesystem?.allowWrite?.length ?? 0;
@@ -277,6 +322,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify("Sandbox initialized", "info");
 		} catch (err) {
 			sandboxEnabled = false;
+			activeConfig = undefined;
 			ctx.ui.notify(`Sandbox initialization failed: ${err instanceof Error ? err.message : err}`, "error");
 		}
 	});
@@ -291,28 +337,86 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.registerCommand("sandbox", {
-		description: "Show sandbox configuration",
-		handler: async (_args, ctx) => {
-			if (!sandboxEnabled) {
+	pi.registerCommand("sandbox-allow-read", {
+		description: "Allow an extra read-only path for this sandboxed session",
+		handler: async (args, ctx) => {
+			if (!sandboxEnabled || !sandboxInitialized || !activeConfig) {
 				ctx.ui.notify("Sandbox is disabled", "info");
 				return;
 			}
 
-			const config = loadConfig(ctx.cwd);
-			const lines = [
-				"Sandbox Configuration:",
-				"",
-				"Network:",
-				`  Allowed: ${config.network?.allowedDomains?.join(", ") || "(none)"}`,
-				`  Denied: ${config.network?.deniedDomains?.join(", ") || "(none)"}`,
-				"",
-				"Filesystem:",
-				`  Deny Read: ${config.filesystem?.denyRead?.join(", ") || "(none)"}`,
-				`  Allow Write: ${config.filesystem?.allowWrite?.join(", ") || "(none)"}`,
-				`  Deny Write: ${config.filesystem?.denyWrite?.join(", ") || "(none)"}`,
-			];
-			ctx.ui.notify(lines.join("\n"), "info");
+			const rawPath = args.trim();
+			if (!rawPath) {
+				ctx.ui.notify("Usage: /sandbox-allow-read <path>", "info");
+				return;
+			}
+
+			const allowedPath = resolveUserPath(rawPath, ctx.cwd);
+			activeConfig = {
+				...activeConfig,
+				filesystem: {
+					...activeConfig.filesystem,
+					allowRead: addUniquePath(activeConfig.filesystem?.allowRead, allowedPath),
+				},
+			};
+			SandboxManager.updateConfig(activeConfig);
+
+			ctx.ui.notify(`Sandbox read access allowed for this session: ${allowedPath}`, "info");
+		},
+	});
+
+	pi.registerCommand("sandbox-allow-write", {
+		description: "Allow an extra writable path for this sandboxed session",
+		handler: async (args, ctx) => {
+			if (!sandboxEnabled || !sandboxInitialized || !activeConfig) {
+				ctx.ui.notify("Sandbox is disabled", "info");
+				return;
+			}
+
+			const rawPath = args.trim();
+			if (!rawPath) {
+				ctx.ui.notify("Usage: /sandbox-allow-write <path>", "info");
+				return;
+			}
+
+			const allowedPath = resolveUserPath(rawPath, ctx.cwd);
+			const allowedComparablePath = comparablePath(allowedPath, ctx.cwd);
+			const previousDenyWrite = activeConfig.filesystem?.denyWrite ?? [];
+			const remainingDenyWrite = previousDenyWrite.filter(
+				(path) => comparablePath(path, ctx.cwd) !== allowedComparablePath,
+			);
+			const removedDenyWrite = previousDenyWrite.filter(
+				(path) => comparablePath(path, ctx.cwd) === allowedComparablePath,
+			);
+
+			activeConfig = {
+				...activeConfig,
+				filesystem: {
+					...activeConfig.filesystem,
+					allowRead: addUniquePath(activeConfig.filesystem?.allowRead, allowedPath),
+					allowWrite: addUniquePath(activeConfig.filesystem?.allowWrite, allowedPath),
+					denyWrite: remainingDenyWrite,
+				},
+			};
+			SandboxManager.updateConfig(activeConfig);
+
+			const removedMessage =
+				removedDenyWrite.length > 0
+					? ` Removed matching denyWrite entries for this session: ${removedDenyWrite.join(", ")}`
+					: "";
+			ctx.ui.notify(`Sandbox write access allowed for this session: ${allowedPath}.${removedMessage}`, "warning");
+		},
+	});
+
+	pi.registerCommand("sandbox", {
+		description: "Show the full effective sandbox configuration",
+		handler: async (_args, ctx) => {
+			if (!sandboxEnabled || !activeConfig) {
+				ctx.ui.notify("Sandbox is disabled", "info");
+				return;
+			}
+
+			ctx.ui.notify(`Sandbox effective configuration:\n\n${JSON.stringify(activeConfig, null, 2)}`, "info");
 		},
 	});
 }
