@@ -1,8 +1,8 @@
 /**
- * Sandbox Extension - OS-level sandboxing for bash commands
+ * Sandbox Extension - OS-level sandboxing for bash and file tools
  *
  * Uses @anthropic-ai/sandbox-runtime to enforce filesystem and network
- * restrictions on bash commands at the OS level (sandbox-exec on macOS,
+ * restrictions on bash commands and read/write/edit file operations at the OS level (sandbox-exec on macOS,
  * bubblewrap on Linux).
  *
  * Config files (merged, project takes precedence):
@@ -44,7 +44,16 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { type BashOperations, createBashTool } from "@mariozechner/pi-coding-agent";
+import {
+	type BashOperations,
+	createBashTool,
+	createEditTool,
+	createReadTool,
+	createWriteTool,
+	type EditOperations,
+	type ReadOperations,
+	type WriteOperations,
+} from "@mariozechner/pi-coding-agent";
 
 interface SandboxConfig extends SandboxRuntimeConfig {
 	enabled?: boolean;
@@ -133,6 +142,132 @@ function comparablePath(input: string, cwd: string): string {
 	return isAbsolute(expandedPath) ? resolve(expandedPath) : resolve(cwd, expandedPath);
 }
 
+function shellQuote(input: string): string {
+	return `'${input.replace(/'/g, `'\\''`)}'`;
+}
+
+function getSandboxProcessEnv(cwd: string): NodeJS.ProcessEnv {
+	return {
+		...process.env,
+		UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(cwd, ".uv-cache"),
+		DVC_GLOBAL_CONFIG_DIR: process.env.DVC_GLOBAL_CONFIG_DIR ?? join(cwd, ".dvc-global-config"),
+		DVC_SYSTEM_CONFIG_DIR: process.env.DVC_SYSTEM_CONFIG_DIR ?? join(cwd, ".dvc-system-config"),
+		DVC_SITE_CACHE_DIR: process.env.DVC_SITE_CACHE_DIR ?? join(cwd, ".dvc-site-cache"),
+		DVC_NO_ANALYTICS: process.env.DVC_NO_ANALYTICS ?? "1",
+	};
+}
+
+function killProcessGroup(child: ReturnType<typeof spawn>) {
+	if (!child.pid) return;
+	try {
+		process.kill(-child.pid, "SIGKILL");
+	} catch {
+		child.kill("SIGKILL");
+	}
+}
+
+function runSandboxedCapture(
+	command: string,
+	cwd: string,
+	getConfig: () => SandboxConfig | undefined,
+	options: { input?: string | Buffer; signal?: AbortSignal } = {},
+): Promise<Buffer> {
+	if (!existsSync(cwd)) {
+		throw new Error(`Working directory does not exist: ${cwd}`);
+	}
+
+	return new Promise((resolvePromise, reject) => {
+		void (async () => {
+			try {
+				const wrappedCommand = await SandboxManager.wrapWithSandbox(command, undefined, getConfig(), options.signal);
+				const child = spawn("bash", ["-c", wrappedCommand], {
+					cwd,
+					detached: true,
+					env: getSandboxProcessEnv(cwd),
+					stdio: ["pipe", "pipe", "pipe"],
+				});
+
+				const stdoutChunks: Buffer[] = [];
+				const stderrChunks: Buffer[] = [];
+				let settled = false;
+
+				const settle = (fn: () => void) => {
+					if (settled) return;
+					settled = true;
+					options.signal?.removeEventListener("abort", onAbort);
+					fn();
+				};
+
+				const onAbort = () => {
+					killProcessGroup(child);
+					settle(() => reject(new Error("aborted")));
+				};
+
+				options.signal?.addEventListener("abort", onAbort, { once: true });
+				child.stdout?.on("data", (data) => stdoutChunks.push(Buffer.from(data)));
+				child.stderr?.on("data", (data) => stderrChunks.push(Buffer.from(data)));
+				child.on("error", (err) => settle(() => reject(err)));
+				child.on("close", (code) => {
+					settle(() => {
+						if (options.signal?.aborted) {
+							reject(new Error("aborted"));
+							return;
+						}
+						if (code !== 0) {
+							const stderr = Buffer.concat(stderrChunks).toString("utf-8").trim();
+							const stdout = Buffer.concat(stdoutChunks).toString("utf-8").trim();
+							reject(new Error(`Sandboxed command failed (${code}): ${stderr || stdout || command}`));
+							return;
+						}
+						resolvePromise(Buffer.concat(stdoutChunks));
+					});
+				});
+
+				if (options.input !== undefined) {
+					child.stdin?.end(options.input);
+				} else {
+					child.stdin?.end();
+				}
+			} catch (error) {
+				reject(error);
+			}
+		})();
+	});
+}
+
+function createSandboxedReadOps(cwd: string, getConfig: () => SandboxConfig | undefined, signal?: AbortSignal): ReadOperations {
+	return {
+		readFile: (path) => runSandboxedCapture(`cat -- ${shellQuote(path)}`, cwd, getConfig, { signal }),
+		access: (path) => runSandboxedCapture(`test -r ${shellQuote(path)}`, cwd, getConfig, { signal }).then(() => {}),
+		detectImageMimeType: async (path) => {
+			try {
+				const output = await runSandboxedCapture(`file --mime-type -b -- ${shellQuote(path)}`, cwd, getConfig, { signal });
+				const mimeType = output.toString("utf-8").trim();
+				return ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mimeType) ? mimeType : null;
+			} catch {
+				return null;
+			}
+		},
+	};
+}
+
+function createSandboxedWriteOps(cwd: string, getConfig: () => SandboxConfig | undefined, signal?: AbortSignal): WriteOperations {
+	return {
+		mkdir: (dir) => runSandboxedCapture(`mkdir -p -- ${shellQuote(dir)}`, cwd, getConfig, { signal }).then(() => {}),
+		writeFile: (path, content) => runSandboxedCapture(`cat > ${shellQuote(path)}`, cwd, getConfig, { input: content, signal }).then(() => {}),
+	};
+}
+
+function createSandboxedEditOps(cwd: string, getConfig: () => SandboxConfig | undefined, signal?: AbortSignal): EditOperations {
+	const readOps = createSandboxedReadOps(cwd, getConfig, signal);
+	const writeOps = createSandboxedWriteOps(cwd, getConfig, signal);
+	return {
+		readFile: readOps.readFile,
+		writeFile: writeOps.writeFile,
+		access: (path) => runSandboxedCapture(`test -r ${shellQuote(path)} && test -w ${shellQuote(path)}`, cwd, getConfig, { signal }).then(() => {}),
+	};
+}
+
 function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): BashOperations {
 	return {
 		async exec(command, cwd, { onData, signal, timeout }) {
@@ -146,14 +281,7 @@ function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): Bas
 				const child = spawn("bash", ["-c", wrappedCommand], {
 					cwd,
 					detached: true,
-					env: {
-						...process.env,
-						UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(cwd, ".uv-cache"),
-						DVC_GLOBAL_CONFIG_DIR: process.env.DVC_GLOBAL_CONFIG_DIR ?? join(cwd, ".dvc-global-config"),
-						DVC_SYSTEM_CONFIG_DIR: process.env.DVC_SYSTEM_CONFIG_DIR ?? join(cwd, ".dvc-system-config"),
-						DVC_SITE_CACHE_DIR: process.env.DVC_SITE_CACHE_DIR ?? join(cwd, ".dvc-site-cache"),
-						DVC_NO_ANALYTICS: process.env.DVC_NO_ANALYTICS ?? "1",
-					},
+					env: getSandboxProcessEnv(cwd),
 					stdio: ["ignore", "pipe", "pipe"],
 				});
 
@@ -163,13 +291,7 @@ function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): Bas
 				if (timeout !== undefined && timeout > 0) {
 					timeoutHandle = setTimeout(() => {
 						timedOut = true;
-						if (child.pid) {
-							try {
-								process.kill(-child.pid, "SIGKILL");
-							} catch {
-								child.kill("SIGKILL");
-							}
-						}
+						killProcessGroup(child);
 					}, timeout * 1000);
 				}
 
@@ -182,13 +304,7 @@ function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): Bas
 				});
 
 				const onAbort = () => {
-					if (child.pid) {
-						try {
-							process.kill(-child.pid, "SIGKILL");
-						} catch {
-							child.kill("SIGKILL");
-						}
-					}
+					killProcessGroup(child);
 				};
 
 				signal?.addEventListener("abort", onAbort, { once: true });
@@ -212,17 +328,65 @@ function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): Bas
 
 export default function (pi: ExtensionAPI) {
 	pi.registerFlag("no-sandbox", {
-		description: "Disable OS-level sandboxing for bash commands",
+		description: "Disable OS-level sandboxing for bash/read/write/edit tools",
 		type: "boolean",
 		default: false,
 	});
 
 	const localCwd = process.cwd();
+	const localRead = createReadTool(localCwd);
+	const localWrite = createWriteTool(localCwd);
+	const localEdit = createEditTool(localCwd);
 	const localBash = createBashTool(localCwd);
 
 	let sandboxEnabled = false;
 	let sandboxInitialized = false;
 	let activeConfig: SandboxConfig | undefined;
+
+	pi.registerTool({
+		...localRead,
+		label: "read (sandboxed)",
+		async execute(id, params, signal, onUpdate, _ctx) {
+			if (!sandboxEnabled || !sandboxInitialized) {
+				return localRead.execute(id, params, signal, onUpdate);
+			}
+
+			const sandboxedRead = createReadTool(localCwd, {
+				operations: createSandboxedReadOps(localCwd, () => activeConfig, signal),
+			});
+			return sandboxedRead.execute(id, params, signal, onUpdate);
+		},
+	});
+
+	pi.registerTool({
+		...localWrite,
+		label: "write (sandboxed)",
+		async execute(id, params, signal, onUpdate, _ctx) {
+			if (!sandboxEnabled || !sandboxInitialized) {
+				return localWrite.execute(id, params, signal, onUpdate);
+			}
+
+			const sandboxedWrite = createWriteTool(localCwd, {
+				operations: createSandboxedWriteOps(localCwd, () => activeConfig, signal),
+			});
+			return sandboxedWrite.execute(id, params, signal, onUpdate);
+		},
+	});
+
+	pi.registerTool({
+		...localEdit,
+		label: "edit (sandboxed)",
+		async execute(id, params, signal, onUpdate, _ctx) {
+			if (!sandboxEnabled || !sandboxInitialized) {
+				return localEdit.execute(id, params, signal, onUpdate);
+			}
+
+			const sandboxedEdit = createEditTool(localCwd, {
+				operations: createSandboxedEditOps(localCwd, () => activeConfig, signal),
+			});
+			return sandboxedEdit.execute(id, params, signal, onUpdate);
+		},
+	});
 
 	pi.registerTool({
 		...localBash,
@@ -247,7 +411,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event) => {
 		if (!sandboxEnabled || !sandboxInitialized || !activeConfig) return;
 
-		let instructions = "The bash command executes in an OS-level sandbox.";
+		let instructions = "The bash, read, write, and edit tools execute their filesystem operations in an OS-level sandbox.";
 		try {
 			instructions = readFileSync(INSTRUCTIONS_PATH, "utf-8").trim();
 		} catch {
