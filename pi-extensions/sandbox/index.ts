@@ -146,9 +146,10 @@ function shellQuote(input: string): string {
 	return `'${input.replace(/'/g, `'\\''`)}'`;
 }
 
-function getSandboxProcessEnv(cwd: string): NodeJS.ProcessEnv {
+function getSandboxProcessEnv(cwd: string, env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return {
 		...process.env,
+		...env,
 		UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(cwd, ".uv-cache"),
 		DVC_GLOBAL_CONFIG_DIR: process.env.DVC_GLOBAL_CONFIG_DIR ?? join(cwd, ".dvc-global-config"),
 		DVC_SYSTEM_CONFIG_DIR: process.env.DVC_SYSTEM_CONFIG_DIR ?? join(cwd, ".dvc-system-config"),
@@ -270,7 +271,7 @@ function createSandboxedEditOps(cwd: string, getConfig: () => SandboxConfig | un
 
 function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): BashOperations {
 	return {
-		async exec(command, cwd, { onData, signal, timeout }) {
+		async exec(command, cwd, { onData, signal, timeout, env }) {
 			if (!existsSync(cwd)) {
 				throw new Error(`Working directory does not exist: ${cwd}`);
 			}
@@ -281,7 +282,7 @@ function createSandboxedBashOps(getConfig: () => SandboxConfig | undefined): Bas
 				const child = spawn("bash", ["-c", wrappedCommand], {
 					cwd,
 					detached: true,
-					env: getSandboxProcessEnv(cwd),
+					env: getSandboxProcessEnv(cwd, env),
 					stdio: ["ignore", "pipe", "pipe"],
 				});
 
@@ -342,6 +343,97 @@ export default function (pi: ExtensionAPI) {
 	let sandboxEnabled = false;
 	let sandboxInitialized = false;
 	let activeConfig: SandboxConfig | undefined;
+
+	function setSandboxOffStatus(ctx: any) {
+		ctx.ui.setStatus("sandbox", ctx.ui.theme.fg("error", "❌ Sandbox off"));
+	}
+
+	function emitSandboxOn(config: SandboxConfig) {
+		pi.events.emit("sandbox:on", { config });
+		pi.events.emit("sandbox:state", { enabled: true, config });
+	}
+
+	function emitSandboxOff(reason: string) {
+		pi.events.emit("sandbox:off", { reason });
+		pi.events.emit("sandbox:state", { enabled: false, reason });
+	}
+
+	function setSandboxStatus(ctx: any, config: SandboxConfig) {
+		const networkCount = config.network?.allowedDomains?.length ?? 0;
+		const writeCount = config.filesystem?.allowWrite?.length ?? 0;
+		ctx.ui.setStatus(
+			"sandbox",
+			ctx.ui.theme.fg("success", `✅ Sandbox on: ${networkCount} domains, ${writeCount} write paths`),
+		);
+	}
+
+	async function disableSandbox(ctx: any, message = "Sandbox disabled for this session") {
+		sandboxEnabled = false;
+		activeConfig = undefined;
+		if (sandboxInitialized) {
+			try {
+				await SandboxManager.reset();
+			} catch {
+				// Ignore cleanup errors.
+			}
+			sandboxInitialized = false;
+		}
+		setSandboxOffStatus(ctx);
+		emitSandboxOff(message);
+		ctx.ui.notify(message, "warning");
+	}
+
+	async function enableSandbox(ctx: any, message = "Sandbox initialized") {
+		const noSandbox = pi.getFlag("no-sandbox") as boolean;
+		if (noSandbox) {
+			await disableSandbox(ctx, "Sandbox disabled via --no-sandbox");
+			return;
+		}
+
+		const config = loadConfig(ctx.cwd);
+		if (!config.enabled) {
+			await disableSandbox(ctx, "Sandbox disabled via config");
+			return;
+		}
+
+		const platform = process.platform;
+		if (platform !== "darwin" && platform !== "linux") {
+			await disableSandbox(ctx, `Sandbox not supported on ${platform}`);
+			return;
+		}
+
+		try {
+			if (sandboxInitialized) {
+				await SandboxManager.reset();
+				sandboxInitialized = false;
+			}
+
+			const configExt = config as unknown as {
+				ignoreViolations?: Record<string, string[]>;
+				enableWeakerNestedSandbox?: boolean;
+			};
+
+			await SandboxManager.initialize({
+				...config,
+				ignoreViolations: configExt.ignoreViolations,
+				enableWeakerNestedSandbox: configExt.enableWeakerNestedSandbox,
+			});
+
+			sandboxEnabled = true;
+			sandboxInitialized = true;
+			activeConfig = config;
+			setSandboxStatus(ctx, config);
+			emitSandboxOn(config);
+			ctx.ui.notify(message, "info");
+		} catch (err) {
+			const reason = `Sandbox initialization failed: ${err instanceof Error ? err.message : err}`;
+			sandboxEnabled = false;
+			activeConfig = undefined;
+			setSandboxOffStatus(ctx);
+			emitSandboxOff(reason);
+			ctx.ui.notify(reason, "error");
+		}
+	}
 
 	pi.registerTool({
 		...localRead,
@@ -435,60 +527,7 @@ ${JSON.stringify(activeConfig, null, 2)}
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		const noSandbox = pi.getFlag("no-sandbox") as boolean;
-
-		if (noSandbox) {
-			sandboxEnabled = false;
-			activeConfig = undefined;
-			ctx.ui.notify("Sandbox disabled via --no-sandbox", "warning");
-			return;
-		}
-
-		const config = loadConfig(ctx.cwd);
-
-		if (!config.enabled) {
-			sandboxEnabled = false;
-			activeConfig = undefined;
-			ctx.ui.notify("Sandbox disabled via config", "info");
-			return;
-		}
-
-		const platform = process.platform;
-		if (platform !== "darwin" && platform !== "linux") {
-			sandboxEnabled = false;
-			activeConfig = undefined;
-			ctx.ui.notify(`Sandbox not supported on ${platform}`, "warning");
-			return;
-		}
-
-		try {
-			const configExt = config as unknown as {
-				ignoreViolations?: Record<string, string[]>;
-				enableWeakerNestedSandbox?: boolean;
-			};
-
-			await SandboxManager.initialize({
-				...config,
-				ignoreViolations: configExt.ignoreViolations,
-				enableWeakerNestedSandbox: configExt.enableWeakerNestedSandbox,
-			});
-
-			sandboxEnabled = true;
-			sandboxInitialized = true;
-			activeConfig = config;
-
-			const networkCount = config.network?.allowedDomains?.length ?? 0;
-			const writeCount = config.filesystem?.allowWrite?.length ?? 0;
-			ctx.ui.setStatus(
-				"sandbox",
-				ctx.ui.theme.fg("accent", `🔒 Sandbox: ${networkCount} domains, ${writeCount} write paths`),
-			);
-			ctx.ui.notify("Sandbox initialized", "info");
-		} catch (err) {
-			sandboxEnabled = false;
-			activeConfig = undefined;
-			ctx.ui.notify(`Sandbox initialization failed: ${err instanceof Error ? err.message : err}`, "error");
-		}
+		await enableSandbox(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -499,6 +538,31 @@ ${JSON.stringify(activeConfig, null, 2)}
 				// Ignore cleanup errors
 			}
 		}
+	});
+
+	pi.registerCommand("sandbox-on", {
+		description: "Enable sandboxing for bash/read/write/edit tools in this session",
+		handler: async (_args, ctx) => {
+			await enableSandbox(ctx, "Sandbox enabled for this session");
+		},
+	});
+
+	pi.registerCommand("sandbox-off", {
+		description: "Disable sandboxing for bash/read/write/edit tools in this session",
+		handler: async (_args, ctx) => {
+			await disableSandbox(ctx);
+		},
+	});
+
+	pi.registerShortcut("ctrl+s", {
+		description: "Toggle sandboxing on/off",
+		handler: async (ctx) => {
+			if (sandboxEnabled && sandboxInitialized) {
+				await disableSandbox(ctx);
+			} else {
+				await enableSandbox(ctx, "Sandbox enabled for this session");
+			}
+		},
 	});
 
 	pi.registerCommand("sandbox-allow-read", {

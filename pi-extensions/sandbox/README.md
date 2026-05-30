@@ -27,6 +27,16 @@ When enabled, the extension proxies:
 
 If the sandbox is disabled or fails to initialize, the tools fall back to Pi's normal local implementations.
 
+## Inter-extension events
+
+The extension publishes sandbox mode changes on Pi's shared extension event bus:
+
+- `sandbox:on` with `{ config }` after sandbox initialization succeeds.
+- `sandbox:off` with `{ reason }` when sandboxing is disabled or initialization fails.
+- `sandbox:state` with `{ enabled, config? | reason? }` for consumers that only want one channel.
+
+The permission-gate extension listens to `sandbox:on`/`sandbox:off`: when sandboxing is on, permission-gate switches to session-local auto-allow so SRT is the single enforcement layer; when sandboxing is off, permission-gate resets to its configured default mode.
+
 ## Configuration files
 
 Configuration is merged in this order:
@@ -69,6 +79,18 @@ Relative paths are interpreted relative to the sandboxed process working directo
 ### `/sandbox`
 
 Shows the effective sandbox configuration for the current session.
+
+### `/sandbox-on`
+
+Enables sandboxing for `bash`, `read`, `write`, and `edit` in the current session. The extension reloads the effective config from `~/.srt-settings.json` and `<cwd>/.pi/sandbox.json` before enabling. The status line shows `✅ Sandbox on` plus the number of allowed domains and writable paths.
+
+### `/sandbox-off`
+
+Disables sandboxing for `bash`, `read`, `write`, and `edit` in the current session. The wrapper tools remain registered, but they fall back to Pi's normal local tool implementations. The status line shows `❌ Sandbox off`.
+
+### `Ctrl+S`
+
+Toggles sandboxing on or off for the current session. Turning it on reloads the effective sandbox config before initializing SRT.
 
 ### `/sandbox-allow-read <path>`
 
