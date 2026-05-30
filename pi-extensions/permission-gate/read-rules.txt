@@ -1,0 +1,13 @@
+# Ordered allow/deny rules for read operations.
+# Evaluated top-to-bottom, first match wins (like firewall rules).
+# Default action (no match) is deny.
+#
+# Syntax:  allow|deny <regex>
+# ~ is expanded to home directory.
+# {cwd} is expanded to the escaped current working directory.
+
+allow ^{cwd}(/|$)
+allow ^~/.pi/
+allow ^~/.nvm/versions/node/v24\.12\.0/lib/node_modules/@mariozechner/pi-coding-agent/
+allow ^/var/folders/.*?/T/pi-clipboard-
+deny  .*

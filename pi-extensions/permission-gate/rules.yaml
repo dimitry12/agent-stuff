@@ -1,0 +1,124 @@
+# Permission Gate Rules — ordered predicates
+#
+# AST-based checking using shfmt --tojson.
+# Two phases, each evaluated top-to-bottom. First match wins.
+#
+# Phase 1: Statement rules — checked once against the whole parsed command.
+#   If a rule matches "deny", the command is denied immediately.
+#   If no rule matches, proceed to phase 2.
+#
+# Phase 2: Command rules — checked for each simple command in the AST.
+#   ALL commands must match an "allow" rule. First match wins per command.
+#   If no rule matches a command, it is denied.
+#
+# Statement predicates:
+#   ast: [types...]                  — AST contains any of these node types
+#   background: true                 — command has background execution (&)
+#   write_redirect_except: [targets] — write redirect to unlisted target
+#
+# Command predicates:
+#   cmd: name | [names...]           — command name matches (~ expanded)
+#   subcmd: [[chain], ...]           — args start with one of these chains
+#   has_arg: arg | [args...]         — any of these args present
+#   arg_matches: pattern | [pats...] — any arg matches regex pattern
+#   no_args: true                    — command has no arguments (beyond name)
+#   assignments: true                — env var assignments precede command
+#
+# All predicates in a rule must match for the rule to fire.
+# An empty predicate {} always matches (catch-all).
+
+# ── Phase 1: Statement rules ────────────────────────────────────────
+
+statement_rules:
+  - deny:
+      ast:
+        - CmdSubst        # $(cmd) or `cmd`
+        - ProcSubst       # <(cmd) or >(cmd)
+        - Subshell         # (cmd)
+        - CoprocClause     # coproc cmd
+        - FuncDecl         # function definitions
+        - ForClause        # for loops
+        - WhileClause      # while loops
+        - IfClause         # if/then/fi
+        - CaseClause       # case/esac
+        - ArithmCmd        # (( ))
+        - LetClause        # let
+        - DeclClause       # export/declare/local
+        - TimeClause       # time cmd
+
+  - deny:
+      background: true
+
+  - deny:
+      write_redirect_except: [/dev/null]
+
+# ── Phase 2: Command rules ──────────────────────────────────────────
+
+command_rules:
+  # Bare assignments (FOO=bar without a command)
+  - deny:
+      assignments: true
+
+  # Global argument deny patterns
+  - deny:
+      arg_matches: ^/etc(/|$)
+
+  # Read-only / harmless commands — any args OK
+  - allow:
+      cmd: [grep, rg, ls, head, tail, wc, uniq, echo, sleep]
+
+  # find — deny dangerous flags, then allow
+  - deny:
+      cmd: find
+      has_arg: [-exec, -execdir, -delete, -ok]
+  - allow:
+      cmd: find
+
+  # sort — deny in-place overwrite, then allow
+  - deny:
+      cmd: sort
+      has_arg: [-o, --output]
+  - allow:
+      cmd: sort
+
+  # gh CLI — only specific subcommands
+  - allow:
+      cmd: gh
+      subcmd:
+        - [issue, view]
+        - [search, issues]
+        - [search, code]
+        - [search, prs]
+        - [search, repos]
+        - [pr, view]
+
+  # tmux — only capture-pane (read-only)
+  - allow:
+      cmd: tmux
+      has_arg: capture-pane
+
+  # claude — only non-interactive prompt mode
+  - allow:
+      cmd: claude
+      has_arg: "-p"
+
+  # ── Web-browser scripts ──────────────────────────────────────────
+  # eval.js intentionally NOT listed (arbitrary JS execution).
+  - allow:
+      cmd:
+        - ~/.pi/agent/skills/web-browser/scripts/check-blocked.js
+        - ~/.pi/agent/skills/web-browser/scripts/cookies.js
+        - ~/.pi/agent/skills/web-browser/scripts/google-results.js
+        - ~/.pi/agent/skills/web-browser/scripts/screenshot.js
+        - ~/.pi/agent/skills/web-browser/scripts/watch.js
+        - ~/.pi/agent/skills/web-browser/scripts/start.js
+      no_args: true
+
+  - allow:
+      cmd:
+        - ~/.pi/agent/skills/web-browser/scripts/dismiss-cookies.js
+        - ~/.pi/agent/skills/web-browser/scripts/nav.js
+        - ~/.pi/agent/skills/web-browser/scripts/content.js
+
+  # Default deny — everything not matched above
+  - deny: {}

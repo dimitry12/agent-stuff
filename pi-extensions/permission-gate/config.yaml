@@ -1,0 +1,15 @@
+# ntfy.sh topic for push notifications when approval is pending.
+# Prefer PI_PERMISSION_GATE_NTFY_TOPIC for private topics.
+# Set to null or remove to disable notifications.
+ntfy_topic: null
+
+# Seconds to wait before sending a ntfy ping.
+approval_timeout_seconds: 300
+
+# Wrap bash tool calls in macOS sandbox-exec (Seatbelt).
+# Only applies on macOS. Set to false to use standard bash.
+sandbox: false
+
+# When true, denied commands are blocked immediately without prompting.
+# When false (default), denied commands show a confirmation dialog.
+auto_deny: false

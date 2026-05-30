@@ -1,0 +1,106 @@
+(version 1)
+
+; ── Debugging ────────────────────────────────────────────────────────
+; Stream denials in real-time (separate terminal):
+;   log stream --predicate 'eventMessage contains "Sandbox" and eventMessage contains "deny"'
+;
+; Check recent denials:
+;   log show --predicate 'eventMessage contains "sandbox" and eventMessage contains "deny"' --style compact --last 10m
+;
+; Test a command manually:
+;   sandbox-exec -f ~/.pi/agent/extensions/permission-gate/sandbox.sb -D "CWD=$(pwd)" bash -c "ls /etc"
+;
+; Verbose trace (uncomment to log all allow/deny decisions):
+; (trace "/tmp/sandbox-trace.sb")
+
+; Deny everything by default
+(deny default)
+
+; Allow read-write access to the current folder and its contents
+(allow file-read* file-write*
+    (subpath (param "CWD")))
+
+; Allow /usr/bin/env to resolve the shebang, and common system binaries
+; process-exec* includes process-exec-interpreter for child process spawning
+(allow process-exec* file-read*
+    (literal "/usr/bin/env")
+    (subpath "/bin")
+    (subpath "/usr/bin")
+    (subpath "/usr/sbin")
+    (subpath "/opt/local/bin")
+    (subpath "/opt/local/lib"))
+
+; Deny reading/writing any .env files
+(deny file-read* file-write*
+    (regex #"\.env$"))
+
+; Allow reading and executing from nvm (all node versions)
+(allow file-read* process-exec
+    (subpath "/Users/dzmitry/.nvm"))
+
+; Allow basic path traversal (stat/readdir on parent directories)
+(allow file-read-metadata)
+(allow file-read-data
+    (literal "/")
+    (literal "/usr")
+    (literal "/usr/bin")
+    (literal "/private")
+    (literal "/private/etc")
+    (literal "/dev"))
+
+; Pi agent config directory
+(allow file-read* file-write* process-exec
+    (subpath "/Users/dzmitry/.pi"))
+
+; System libraries and frameworks needed by Node.js
+(allow file-read-data file-read-xattr
+    (subpath "/usr/lib")
+    (subpath "/usr/share")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/Library/Preferences")
+    (literal "/dev/urandom")
+    (literal "/dev/null")
+    (literal "/dev/dtracehelper")
+    (subpath "/private/var/db/timezone")
+    (literal "/etc/localtime")
+    (subpath "/private/etc"))
+
+; Allow write to dtracehelper and /dev/null (needed for stdio: 'ignore')
+(allow file-write-data file-ioctl
+    (literal "/dev/dtracehelper")
+    (literal "/dev/null"))
+
+; System temp directory (used by os.tmpdir(), child processes, etc.)
+(allow file-read* file-write*
+    (subpath "/private/var/folders"))
+
+; Allow TTY access (interactive terminal / raw mode)
+(allow file-read* file-write* file-ioctl
+    (literal "/dev/tty")
+    (regex #"^/dev/ttys[0-9]+$"))
+
+; Core process operations
+(allow sysctl-read)
+(allow mach-lookup)
+(allow process-fork)
+(allow iokit-open)
+(allow system-socket)
+(allow ipc-posix-shm-read-data)
+(allow user-preference-read)
+
+; Allow all networking
+(allow network*)
+
+; ── Web Browser Skill ────────────────────────────────────────────────
+; Chrome cannot run inside a seatbelt sandbox (forbidden-sandbox-reinit
+; blocks Chrome's multi-process sandbox setup, causing crashes).
+;
+; Chrome must be started BEFORE pi (it connects via localhost:9222).
+;
+; ── Usage ────────────────────────────────────────────────────────────
+; This profile is applied automatically by the permission-gate extension
+; to every bash tool call. No manual sandbox-exec invocation needed.
+;
+; Manual usage (e.g. sandboxing pi itself):
+;   sandbox-exec -f ~/.pi/agent/extensions/permission-gate/sandbox.sb -D "CWD=$(pwd)" pi

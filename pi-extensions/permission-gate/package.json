@@ -1,0 +1,16 @@
+{
+	"name": "pi-permission-gate",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"yaml": "^2.7.0"
+	},
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"devDependencies": {
+		"jiti": "^2.6.1"
+	}
+}

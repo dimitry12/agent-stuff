@@ -1,0 +1,9 @@
+# Ordered allow/deny rules for write operations.
+# Evaluated top-to-bottom, first match wins (like firewall rules).
+# Default action (no match) is deny.
+#
+# Syntax:  allow|deny <regex>
+# ~ is expanded to home directory.
+# {cwd} is expanded to the escaped current working directory.
+
+deny  .*

@@ -1,0 +1,12 @@
+{
+  "_comments": {
+    "why_file_dep": "@earendil-works/gondolin is built from a local git checkout at ~/.pi/contrib/earendil-works/gondolin. The 'host' subdirectory is the actual npm package. After pulling new changes, rebuild with: cd ~/.pi/contrib/earendil-works/gondolin && npx pnpm install && npx pnpm build",
+    "why_absolute_path": "Relative file: paths are resolved from this package.json's directory. The relative path would be fragile (../../../../.pi/contrib/...), so we use an absolute path instead.",
+    "esm_only": "@earendil-works/gondolin exports only 'import' (no 'require'). Node CJS require() will fail with ERR_PACKAGE_PATH_NOT_EXPORTED. This is fine because pi loads extensions via jiti which handles ESM imports."
+  },
+  "name": "pi-gondolin",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/gondolin": "file:/Users/dzmitry/.pi/contrib/earendil-works/gondolin/host"
+  }
+}
